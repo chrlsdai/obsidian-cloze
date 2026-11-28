@@ -39,9 +39,19 @@ export class AnkiPayloadFactory {
 
     /**
      * Builds the payload for updating existing Anki notes.
+     *
+     * Each note's tags are replaced with its Obsidian tags. Anki-managed tags
+     * (see {@link PRESERVED_ANKI_TAGS}) found in `currentTags` are kept, so a
+     * sync never clears a card's leech or marked status.
+     *
+     * @param notes       - Notes to update; each must have an `id`.
+     * @param currentTags - The notes' current Anki tags, keyed by note ID.
      * @throws {Error} If any `note` is missing an `id`.
      */
-    async buildUpdateNotesPayload(notes: Note[]): Promise<UpdateNotesPayload> {
+    async buildUpdateNotesPayload(
+        notes: Note[],
+        currentTags: ReadonlyMap<number, readonly string[]> = new Map(),
+    ): Promise<UpdateNotesPayload> {
         return {
             notes: await Promise.all(notes.map(async (note) => {
                 if (note.id === undefined) {
@@ -50,6 +60,10 @@ export class AnkiPayloadFactory {
                 return {
                     id: note.id,
                     fields: await this.buildFields(note),
+                    tags: mergePreservedTags(
+                        transformTags(note.tags),
+                        currentTags.get(note.id) ?? [],
+                    ),
                 };
             })),
         };
@@ -75,6 +89,26 @@ export class AnkiPayloadFactory {
             } : {}),
         };
     }
+}
+
+/**
+ * Tags Anki itself manages. They are kept on a note when its tags are
+ * replaced during an update, even though they don't appear in Obsidian.
+ * Compared case-insensitively, as Anki does.
+ */
+export const PRESERVED_ANKI_TAGS: ReadonlySet<string> = new Set(['leech', 'marked']);
+
+/** Appends any preserved Anki tags from `ankiTags` that `obsidianTags` lacks. */
+function mergePreservedTags(
+    obsidianTags: string[],
+    ankiTags: readonly string[],
+): string[] {
+    const present = new Set(obsidianTags.map(t => t.toLowerCase()));
+    const kept = ankiTags.filter(t => {
+        const lower = t.toLowerCase();
+        return PRESERVED_ANKI_TAGS.has(lower) && !present.has(lower);
+    });
+    return [...obsidianTags, ...kept];
 }
 
 /**

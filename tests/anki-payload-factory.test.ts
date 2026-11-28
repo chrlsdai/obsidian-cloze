@@ -205,6 +205,51 @@ describe('AnkiPayloadFactory', () => {
             expect(payload.notes[0].fields['Back']).toBe('The answer');
         });
 
+        it('sends the note\'s current Obsidian tags so tag edits reach Anki', async () => {
+            const factory = new AnkiPayloadFactory(makeConfig(), stubContext, STUB_MEDIA_CTX);
+            const note = makeNote({ id: 7, tags: ['#review', '#language/japanese'] });
+
+            const payload = await factory.buildUpdateNotesPayload([note]);
+
+            expect(payload.notes[0].tags).toEqual(['review', 'language::japanese']);
+        });
+
+        it('sends an empty tag list when every tag was removed in Obsidian', async () => {
+            const factory = new AnkiPayloadFactory(makeConfig(), stubContext, STUB_MEDIA_CTX);
+            const note = makeNote({ id: 7, tags: [] });
+
+            const payload = await factory.buildUpdateNotesPayload(
+                [note],
+                new Map([[7, ['old-tag']]]),
+            );
+
+            expect(payload.notes[0].tags).toEqual([]);
+        });
+
+        it('keeps Anki-managed leech and marked tags, matched case-insensitively', async () => {
+            const factory = new AnkiPayloadFactory(makeConfig(), stubContext, STUB_MEDIA_CTX);
+            const note = makeNote({ id: 7, tags: ['review'] });
+
+            const payload = await factory.buildUpdateNotesPayload(
+                [note],
+                new Map([[7, ['review', 'leech', 'Marked', 'obsidian-floating', 'manual']]]),
+            );
+
+            expect(payload.notes[0].tags).toEqual(['review', 'leech', 'Marked']);
+        });
+
+        it('does not duplicate a preserved tag that is also written in Obsidian', async () => {
+            const factory = new AnkiPayloadFactory(makeConfig(), stubContext, STUB_MEDIA_CTX);
+            const note = makeNote({ id: 7, tags: ['marked'] });
+
+            const payload = await factory.buildUpdateNotesPayload(
+                [note],
+                new Map([[7, ['marked']]]),
+            );
+
+            expect(payload.notes[0].tags).toEqual(['marked']);
+        });
+
         it('batches multiple notes into a single payload', async () => {
             const factory = new AnkiPayloadFactory(makeConfig(), stubContext, STUB_MEDIA_CTX);
             const notes = [makeNote({ id: 1 }), makeNote({ id: 2 }), makeNote({ id: 3 })];

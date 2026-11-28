@@ -21,6 +21,79 @@ export function createEmptyMediaCache(): MediaCache {
     return { fileHashes: {}, uploads: {} };
 }
 
+/**
+ * Glob matching every filename this plugin uploads: a 64-character SHA-256
+ * hex digest plus an extension. Lets {@link reconcileUploads} list only
+ * the plugin's own files rather than the user's whole media collection.
+ */
+export const UPLOAD_FILENAME_PATTERN = `${"?".repeat(64)}.*`;
+
+/**
+ * Makes the upload cache match what Anki actually has. Guards against the
+ * cache going stale when Anki changes outside the plugin — a profile switch,
+ * deleted media, or a restored backup — which would otherwise leave cards
+ * with broken images.
+ *
+ * Each cached upload Anki no longer has is re-uploaded straight from the
+ * vault, so existing cards are repaired without re-syncing their files.
+ * This uses the hash cache to find a vault file with that content, and only
+ * when the file is unchanged since it was hashed. Otherwise the record is
+ * dropped, and the image is uploaded the next time a card using it syncs.
+ *
+ * Costs one request returning filenames only, plus one upload per missing
+ * image. If Anki can't be asked, the cache is left as-is so the sync can
+ * still proceed.
+ */
+export async function reconcileUploads({ app, client, cache }: MediaResolutionContext): Promise<void> {
+    if (Object.keys(cache.uploads).length === 0) return;
+
+    let present: Set<string>;
+    try {
+        present = new Set(await client.fetchMediaFileNames(UPLOAD_FILENAME_PATTERN));
+    } catch (error: unknown) {
+        console.warn(`Could not verify cached media uploads; trusting the cache: ${String(error)}`);
+        return;
+    }
+
+    for (const [hash, record] of Object.entries(cache.uploads)) {
+        if (present.has(record.filename)) continue;
+        delete cache.uploads[hash];
+
+        const source = findUnchangedSource(hash, app, cache);
+        if (!source) continue;
+        try {
+            await storeFile(source, record.filename, app, client);
+            cache.uploads[hash] = { filename: record.filename, uploadedAt: Date.now() };
+        } catch (error: unknown) {
+            console.warn(`Could not re-upload "${source.path}" to Anki: ${String(error)}`);
+        }
+    }
+}
+
+/**
+ * Returns a vault file whose cached hash is `hash` and whose mtime still
+ * matches the cache, i.e. whose content is known to be unchanged.
+ */
+function findUnchangedSource(hash: string, app: App, cache: MediaCache): TFile | null {
+    for (const [path, entry] of Object.entries(cache.fileHashes)) {
+        if (entry.hash !== hash) continue;
+        const file = app.vault.getFileByPath(path);
+        if (file && file.stat.mtime === entry.mtime) return file;
+    }
+    return null;
+}
+
+/** Asks Anki to copy `file` from the vault into its media collection as `filename`. */
+async function storeFile(
+    file: TFile,
+    filename: string,
+    app: App,
+    client: AnkiConnectClient,
+): Promise<void> {
+    const absolutePath = (app.vault.adapter as FileSystemAdapter).getFullPath(file.path);
+    await client.storeMediaFile(filename, absolutePath);
+}
+
 /** A dependency bundle threaded through the payload-building pipeline. */
 export interface MediaResolutionContext {
     app: App;
@@ -72,8 +145,7 @@ async function resolveUpload(
     if (existing) return existing.filename;
 
     const filename = `${hash}.${file.extension.toLowerCase()}`;
-    const absolutePath = (app.vault.adapter as FileSystemAdapter).getFullPath(file.path);
-    await client.storeMediaFile(filename, absolutePath);
+    await storeFile(file, filename, app, client);
     cache.uploads[hash] = { filename, uploadedAt: Date.now() };
     return filename;
 }

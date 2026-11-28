@@ -7,7 +7,7 @@ import { resolveConfig, pushNotes } from "./anki/pusher";
 import { AnkiConnectClient } from "./anki/connect-client";
 import { AnkiConfig } from "./anki/payload-factory";
 import { tagFloatingNotes as applyFloatingTag, FLOATING_TAG } from "./anki/tagger";
-import { createEmptyMediaCache, MediaCache } from "./anki/media";
+import { createEmptyMediaCache, MediaCache, reconcileUploads } from "./anki/media";
 
 interface PluginData {
     fileSyncTimes: Record<string, number>;
@@ -103,22 +103,31 @@ export default class ClozePlugin extends Plugin {
             new Notice('Scan folder is set but does not point to a valid folder.');
             return;
         }
+        const client = new AnkiConnectClient();
+        const mediaCtx = { app: this.app, client, cache: this.mediaCache };
+
         if (files.length === 0) {
+            // Still check uploaded images, so cards whose images Anki lost
+            // (e.g. after a profile switch) are repaired without any edits.
+            await reconcileUploads(mediaCtx);
+            await this.saveSettings();
             new Notice('No files to process. Everything is up to date!');
             return;
         }
 
         new Notice('Connecting…');
-        const client = new AnkiConnectClient();
 
         let configResult;
         try {
-            configResult = await resolveConfig(
-                this.settings.deckName,
-                this.settings.modelName,
-                this.settings.sourceField,
-                client
-            );
+            [configResult] = await Promise.all([
+                resolveConfig(
+                    this.settings.deckName,
+                    this.settings.modelName,
+                    this.settings.sourceField,
+                    client
+                ),
+                reconcileUploads(mediaCtx),
+            ]);
         } catch (error: unknown) {
             new Notice(String(error))
             return;
@@ -175,6 +184,12 @@ export default class ClozePlugin extends Plugin {
         client: AnkiConnectClient,
     ): Promise<void> {
         const noteFile = await NoteFile.load(this.app, file);
+        if (noteFile.skippedCount > 0) {
+            new Notice(
+                `"${file.name}": skipped ${noteFile.skippedCount} card(s) that don't start ` +
+                `at the beginning of a line (for example, inside a list).`,
+            );
+        }
 
         const { updates, errors } = await pushNotes(
             noteFile.notes,
@@ -254,13 +269,13 @@ export default class ClozePlugin extends Plugin {
     // ── File collection ──────────────────────────────────────────────────────────
 
     /**
-     * Returns every TFile within the configured scan scope:
+     * Returns every Markdown file within the configured scan scope:
      * the whole vault when scanFolder is empty, or the named folder's tree
      * otherwise. Returns null when scanFolder is set but does not resolve to
      * a valid TFolder.
      */
     private collectScopedFiles(): TFile[] | null {
-        if (!this.settings.scanFolder) return this.app.vault.getFiles();
+        if (!this.settings.scanFolder) return this.app.vault.getMarkdownFiles();
         const folder = this.app.vault.getAbstractFileByPath(
             this.settings.scanFolder,
         );
@@ -278,11 +293,11 @@ export default class ClozePlugin extends Plugin {
         }) ?? null;
     }
 
-    /** Recursively collects every TFile within a TFolder. */
+    /** Recursively collects every Markdown TFile within a TFolder. */
     private collectFilesInFolder(folder: TFolder): TFile[] {
         const files: TFile[] = [];
         for (const child of folder.children) {
-            if (child instanceof TFile) files.push(child);
+            if (child instanceof TFile && child.extension === 'md') files.push(child);
             else if (child instanceof TFolder) files.push(...this.collectFilesInFolder(child));
         }
         return files;
@@ -290,10 +305,14 @@ export default class ClozePlugin extends Plugin {
 
     // ── Data persistence ─────────────────────────────────────────────────────────
 
-    /** Clears file-sync timestamps so the next sync re-processes every file. */
+    /**
+     * Clears file-sync timestamps and the media cache, so the next sync
+     * re-processes every file and re-uploads every image.
+     */
     private async resetCache(): Promise<void> {
         this.fileSyncTimes = {};
+        this.mediaCache = createEmptyMediaCache();
         await this.saveSettings();
-        new Notice("Last run timestamp reset. Next run will return all files.");
+        new Notice("Cache cleared. The next sync will process every file and re-upload images.");
     }
 }

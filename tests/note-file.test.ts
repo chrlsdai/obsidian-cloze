@@ -6,10 +6,10 @@
  * single-use — after one successful write the instance becomes stale.
  */
 
-import { NoteFile, NoteFileMismatchError, NoteFileStaleError } from '../src/note/file';
+import { NoteFile, NoteFileStaleError } from '../src/note/file';
 import { App, Component, MarkdownRenderer, TFile } from 'obsidian';
-import { parseNotesFromElement } from '../src/note/parsing';
-import { locateNotes, applyNoteUpdates } from '../src/note/writing';
+import { parseMarkedNotes } from '../src/note/parsing';
+import { locateNotes, applyNoteUpdates, markNoteHeaders } from '../src/note/writing';
 import type { Note, NoteLocation } from '../src/note/schema';
 
 jest.mock('obsidian');
@@ -19,9 +19,16 @@ jest.mock('../src/note/writing');
 // ── Typed mock references ──────────────────────────────────────────────────────
 
 const mockLocateNotes = locateNotes as jest.MockedFunction<typeof locateNotes>;
-const mockParseNotesFromElement = parseNotesFromElement as jest.MockedFunction<
-    typeof parseNotesFromElement
->;
+const mockParseMarkedNotes = parseMarkedNotes as jest.MockedFunction<typeof parseMarkedNotes>;
+const mockMarkNoteHeaders = markNoteHeaders as jest.MockedFunction<typeof markNoteHeaders>;
+
+/** Makes parseMarkedNotes report `notes`, each marked with the matching location index. */
+function parsesInOrder(notes: Note[], skippedCount = 0): void {
+    mockParseMarkedNotes.mockReturnValue({
+        notes: notes.map((note, locationIndex) => ({ note, locationIndex })),
+        skippedCount,
+    });
+}
 const mockApplyNoteUpdates = applyNoteUpdates as jest.MockedFunction<typeof applyNoteUpdates>;
 
 /** The Component constructor, cast so Jest mock methods are accessible. */
@@ -78,7 +85,7 @@ async function loadWithNotes(n: number, content = '## markdown'): Promise<Loaded
         makeLocation(i * 100, (i + 1) * 100 - 1),
     );
     mockLocateNotes.mockReturnValue(locations);
-    mockParseNotesFromElement.mockReturnValue(notes);
+    parsesInOrder(notes);
 
     const { app, vaultModify } = makeApp(content);
     const file = makeFile();
@@ -100,7 +107,8 @@ describe('NoteFile', () => {
 
         // Sensible defaults that individual tests override as needed
         mockLocateNotes.mockReturnValue([]);
-        mockParseNotesFromElement.mockReturnValue([]);
+        mockMarkNoteHeaders.mockImplementation((md: string) => md);
+        parsesInOrder([]);
         mockApplyNoteUpdates.mockImplementation((md: string) => `${md} [modified]`);
     });
 
@@ -125,21 +133,30 @@ describe('NoteFile', () => {
             expect(mockLocateNotes).toHaveBeenCalledWith(markdown);
         });
 
-        it('calls MarkdownRenderer.render with app, markdown, a div, the file path, and the component', async () => {
+        it('marks note headers using the original markdown and its located notes', async () => {
             const markdown = '> [!note] Example';
+            const locations = [makeLocation(0, 0)];
+            mockLocateNotes.mockReturnValue(locations);
             const { app } = makeApp(markdown);
+            await NoteFile.load(app, makeFile());
+            expect(mockMarkNoteHeaders).toHaveBeenCalledWith(markdown, locations);
+        });
+
+        it('calls MarkdownRenderer.render with app, the marked markdown, a div, the file path, and the component', async () => {
+            mockMarkNoteHeaders.mockReturnValue('marked copy');
+            const { app } = makeApp('> [!note] Example');
             const file = makeFile('test.md', 'vault/test.md');
             await NoteFile.load(app, file);
             expect(mockRender).toHaveBeenCalledWith(
                 app,
-                markdown,
+                'marked copy',
                 expect.any(HTMLDivElement),
                 'vault/test.md',
                 mockComponent,
             );
         });
 
-        it('passes the same container element to MarkdownRenderer.render and parseNotesFromElement', async () => {
+        it('passes the same container element to MarkdownRenderer.render and parseMarkedNotes', async () => {
             let capturedContainer: HTMLElement | undefined;
             mockRender.mockImplementation(
                 (_a: unknown, _b: unknown, container: HTMLElement) => {
@@ -149,14 +166,14 @@ describe('NoteFile', () => {
             );
             const { app } = makeApp();
             await NoteFile.load(app, makeFile());
-            expect(mockParseNotesFromElement).toHaveBeenCalledWith(capturedContainer);
+            expect(mockParseMarkedNotes).toHaveBeenCalledWith(capturedContainer);
         });
 
-        it('exposes the notes returned by parseNotesFromElement via notes', async () => {
+        it('exposes the notes returned by parseMarkedNotes via notes', async () => {
             const notes = [makeNote('alpha'), makeNote('beta')];
             const locations = [makeLocation(0, 10), makeLocation(11, 20)];
             mockLocateNotes.mockReturnValue(locations);
-            mockParseNotesFromElement.mockReturnValue(notes);
+            parsesInOrder(notes);
             const { app } = makeApp();
             const noteFile = await NoteFile.load(app, makeFile());
             expect(noteFile.notes).toEqual(notes);
@@ -186,25 +203,38 @@ describe('NoteFile', () => {
             expect(noteFile.needsReload).toBe(false);
         });
 
-        it('throws NoteFileMismatchError when locateNotes and parseNotesFromElement return different counts', async () => {
-            mockLocateNotes.mockReturnValue([makeLocation(0, 10), makeLocation(11, 20)]);
-            mockParseNotesFromElement.mockReturnValue([makeNote()]);
+        it('does not throw when more notes are located than render (e.g. one inside a code block)', async () => {
+            // Location 0 is inside a code block, so only location 1 renders as a card.
+            const real = makeNote('real');
+            mockLocateNotes.mockReturnValue([makeLocation(0, 2), makeLocation(5, 6)]);
+            mockParseMarkedNotes.mockReturnValue({ notes: [{ note: real, locationIndex: 1 }], skippedCount: 0 });
             const { app } = makeApp();
-            await expect(NoteFile.load(app, makeFile())).rejects.toBeInstanceOf(
-                NoteFileMismatchError,
-            );
+            const noteFile = await NoteFile.load(app, makeFile());
+            expect(noteFile.notes).toEqual([real]);
         });
 
-        it('NoteFileMismatchError message contains the located count and parsed count', async () => {
-            mockLocateNotes.mockReturnValue([makeLocation(0, 10), makeLocation(11, 20)]);
-            mockParseNotesFromElement.mockReturnValue([makeNote()]);
+        it('exposes how many rendered cards could not be located', async () => {
+            mockParseMarkedNotes.mockReturnValue({ notes: [], skippedCount: 2 });
             const { app } = makeApp();
-            const error = await NoteFile.load(app, makeFile('quiz.md', 'decks/quiz.md')).catch(
-                (e: Error) => e,
-            );
-            expect(error).toBeInstanceOf(NoteFileMismatchError)
-            expect(error).toHaveProperty('message', expect.stringContaining('2'));
-            expect(error).toHaveProperty('message', expect.stringContaining('1'));
+            const noteFile = await NoteFile.load(app, makeFile());
+            expect(noteFile.skippedCount).toBe(2);
+        });
+
+        it('counts a note whose marker points past the located notes as skipped', async () => {
+            mockLocateNotes.mockReturnValue([makeLocation(0, 2)]);
+            mockParseMarkedNotes.mockReturnValue({
+                notes: [{ note: makeNote('ghost'), locationIndex: 7 }],
+                skippedCount: 0,
+            });
+            const { app } = makeApp();
+            const noteFile = await NoteFile.load(app, makeFile());
+            expect(noteFile.notes).toHaveLength(0);
+            expect(noteFile.skippedCount).toBe(1);
+        });
+
+        it('skippedCount is zero when every card is located', async () => {
+            const { noteFile } = await loadWithNotes(2);
+            expect(noteFile.skippedCount).toBe(0);
         });
 
         it('loads with an empty notes array when both locate and parse return zero items', async () => {
@@ -434,6 +464,21 @@ describe('NoteFile', () => {
                 expect(usedLocations).toContain(locations[1]);
             });
 
+            it('writes to the location named by each note\'s marker, not its position', async () => {
+                // Location 0 is a code-block example; the only real card is at location 1.
+                const locations = [makeLocation(0, 2), makeLocation(5, 6)];
+                mockLocateNotes.mockReturnValue(locations);
+                mockParseMarkedNotes.mockReturnValue({
+                    notes: [{ note: makeNote('real'), locationIndex: 1 }],
+                    skippedCount: 0,
+                });
+                const { app } = makeApp('md');
+                const noteFile = await NoteFile.load(app, makeFile());
+                mockApplyNoteUpdates.mockReturnValue('changed');
+                await noteFile.updateNotes([{ id: '42' }]);
+                expect(mockApplyNoteUpdates).toHaveBeenCalledWith('md', locations[1], { id: '42' });
+            });
+
             it('passes the exact fields object to applyNoteUpdates', async () => {
                 const { noteFile } = await loadWithNotes(1, 'original');
                 mockApplyNoteUpdates.mockReturnValue('updated');
@@ -535,35 +580,6 @@ describe('NoteFile', () => {
             const { app } = makeApp();
             await NoteFile.load(app, makeFile());
             expect(order.indexOf('load')).toBeLessThan(order.indexOf('render'));
-        });
-    });
-
-    describe('NoteFileMismatchError', () => {
-        it('is an instance of Error', () => {
-            expect(new NoteFileMismatchError(2, 3)).toBeInstanceOf(Error);
-        });
-
-        it('has name "NoteFileMismatchError"', () => {
-            expect(new NoteFileMismatchError(2, 3).name).toBe('NoteFileMismatchError');
-        });
-
-        it('message includes the number of located notes', () => {
-            const err = new NoteFileMismatchError(5, 3);
-            expect(err.message).toContain('5');
-        });
-
-        it('message includes the number of parsed notes', () => {
-            const err = new NoteFileMismatchError(5, 3);
-            expect(err.message).toContain('3');
-        });
-
-        it('is thrown by NoteFile.load on a count mismatch', async () => {
-            mockLocateNotes.mockReturnValue([makeLocation(0, 10)]);
-            mockParseNotesFromElement.mockReturnValue([makeNote(), makeNote()]);
-            const { app } = makeApp();
-            await expect(NoteFile.load(app, makeFile())).rejects.toBeInstanceOf(
-                NoteFileMismatchError,
-            );
         });
     });
 

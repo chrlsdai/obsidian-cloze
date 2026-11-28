@@ -1,4 +1,11 @@
-import { METADATA_HEADER, METADATA_HEADER_REGEX, NOTE_HEADER_REGEX, NoteLocation, NoteUpdate } from "./schema";
+import {
+    METADATA_HEADER,
+    METADATA_HEADER_REGEX,
+    NOTE_HEADER_REGEX,
+    NOTE_MARKER_PREFIX,
+    NoteLocation,
+    NoteUpdate,
+} from "./schema";
 
 /**
  * Scans a Markdown string and returns the line-index boundaries of every
@@ -71,6 +78,32 @@ export function locateNotes(markdown: string): NoteLocation[] {
     }
 
     return locations;
+}
+
+/**
+ * Returns a copy of `markdown` in which each located card's header line has
+ * its title replaced by a marker naming the card's index in `locations`,
+ * e.g. `> [!note]- Title` becomes `> [!note]- obsidian-cloze-loc-2`.
+ *
+ * The copy is only rendered, never saved. The plugin never uses callout
+ * titles, so nothing is lost, and the marker lets parseMarkedNotes() pair
+ * each rendered card with its exact source location. A "card" located inside
+ * a code block gets a marker too, but it renders as code, not as a callout,
+ * so it is ignored.
+ *
+ * @param markdown  - The raw Markdown source.
+ * @param locations - The output of {@link locateNotes} for `markdown`.
+ */
+export function markNoteHeaders(
+    markdown: string,
+    locations: readonly NoteLocation[],
+): string {
+    const lines = markdown.split(/\r?\n/);
+    locations.forEach(({ noteStart }, index) => {
+        const header = lines[noteStart]?.match(NOTE_HEADER_REGEX);
+        if (header) lines[noteStart] = `${header[0]} ${NOTE_MARKER_PREFIX}${index}`;
+    });
+    return lines.join('\n');
 }
 
 /** Matches a level-1 `[!note]` header; rejects level-2+ lines via lookahead. */

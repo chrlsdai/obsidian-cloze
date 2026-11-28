@@ -47,13 +47,16 @@ export function transformClozes(el: HTMLElement): void {
         if (node !== el && node.matches('span.cloze')) {
             const num = parseInt(node.getAttribute('id') ?? '', 10);
             const id = (Number.isInteger(num) && num > 0) ? num : nextId();
-            const body = node.innerHTML; // inner spans already replaced by recursion
             const hint = node.getAttribute('hint');
 
+            // Move the existing child nodes between plain-text delimiters rather
+            // than splicing `innerHTML` into a string: a string passed to
+            // replaceWith() becomes a text node, so already-escaped entities
+            // (e.g. `&amp;`) would be escaped a second time on serialisation.
             node.replaceWith(
-                hint
-                    ? `{{c${id}::${body}::${hint}}}`
-                    : `{{c${id}::${body}}}`
+                `{{c${id}::`,
+                ...node.childNodes,
+                hint ? `::${hint}}}` : '}}',
             );
         }
     };

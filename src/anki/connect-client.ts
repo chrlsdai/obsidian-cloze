@@ -92,6 +92,24 @@ export class AnkiConnectClient {
     }
 
     /**
+     * Returns the current Anki tags of each note in `ids`, keyed by note ID.
+     * Notes that no longer exist in Anki are omitted from the map.
+     */
+    async fetchNoteTags(ids: number[]): Promise<Map<number, string[]>> {
+        const infos = await this.ankiRequest<Array<Partial<NoteInfo> | null>>(
+            "notesInfo",
+            { notes: ids },
+        );
+        const tagsById = new Map<number, string[]>();
+        for (const info of infos) {
+            if (info && typeof info.noteId === 'number' && Array.isArray(info.tags)) {
+                tagsById.set(info.noteId, info.tags);
+            }
+        }
+        return tagsById;
+    }
+
+    /**
      * Adds one or more space-separated `tags` to every note in `notes`.
      */
     async addTags(notes: number[], tags: string): Promise<void> {
@@ -128,6 +146,14 @@ export class AnkiConnectClient {
     async storeMediaFile(filename: string, path: string): Promise<string> {
         return this.ankiRequest("storeMediaFile", { filename, path, deleteExisting: true });
     }
+
+    /**
+     * Returns the names (not contents) of files in Anki's media collection
+     * matching the glob `pattern`.
+     */
+    async fetchMediaFileNames(pattern: string): Promise<string[]> {
+        return this.ankiRequest("getMediaFilesNames", { pattern });
+    }
 }
 
 export interface AddNotesPayload {
@@ -143,5 +169,13 @@ export interface UpdateNotesPayload {
     notes: Array<{
         id: number;
         fields: Record<string, string>;
+        /** Replaces the note's entire tag list in Anki. */
+        tags: string[];
     }>;
+}
+
+/** The subset of an AnkiConnect `notesInfo` entry this plugin reads. */
+interface NoteInfo {
+    noteId: number;
+    tags: string[];
 }

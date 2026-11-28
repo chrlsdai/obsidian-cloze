@@ -7,8 +7,8 @@
  * Adjust the first import path to match your project's file layout.
  */
 
-import { locateNotes, applyNoteUpdates } from '../src/note/writing';
-import { NOTE_HEADER, METADATA_HEADER, NoteLocation } from '../src/note/schema';
+import { locateNotes, applyNoteUpdates, markNoteHeaders } from '../src/note/writing';
+import { NOTE_HEADER, METADATA_HEADER, NOTE_MARKER_PREFIX, NoteLocation } from '../src/note/schema';
 
 // ── Helpers ──────────────────────────────────────────────────────────────────
 
@@ -784,5 +784,47 @@ describe('applyNoteUpdates – metadata range outside note range', () => {
         expect(() =>
             applyNoteUpdates(md, loc, { due: '2024-01-01' })
         ).toThrow(RangeError);
+    });
+});
+
+
+describe('markNoteHeaders — render-only copy that tags each card with its location', () => {
+    it('replaces each card title with a marker naming its index in locateNotes output', () => {
+        const md = doc('> [!note]- First', '> a', '', '> [!note] Second', '> b');
+        const marked = markNoteHeaders(md, locateNotes(md)).split('\n');
+        expect(marked[0]).toBe(`> [!note]- ${NOTE_MARKER_PREFIX}0`);
+        expect(marked[3]).toBe(`> [!note] ${NOTE_MARKER_PREFIX}1`);
+    });
+
+    it('adds a marker to a header that has no title', () => {
+        const md = doc('> [!note]', '> body');
+        expect(markNoteHeaders(md, locateNotes(md))).toBe(doc(`> [!note] ${NOTE_MARKER_PREFIX}0`, '> body'));
+    });
+
+    it('leaves every other line untouched', () => {
+        const md = doc('# Heading', '> [!note]- T', '> body {cloze}', '>> [!note-metadata]-', '>> id: 5', 'after');
+        const marked = markNoteHeaders(md, locateNotes(md)).split('\n');
+        expect(marked.filter((_, i) => i !== 1)).toEqual(md.split('\n').filter((_, i) => i !== 1));
+    });
+
+    it('marks a header inside a code block too, keeping indices aligned with locateNotes', () => {
+        // The example renders as code, never as a callout, so its marker is harmless.
+        const md = doc('```', '> [!note] Example', '```', '', '> [!note] Real', '> body');
+        const locations = locateNotes(md);
+        expect(locations).toHaveLength(2);
+        const marked = markNoteHeaders(md, locations).split('\n');
+        expect(marked[1]).toBe(`> [!note] ${NOTE_MARKER_PREFIX}0`);
+        expect(marked[4]).toBe(`> [!note] ${NOTE_MARKER_PREFIX}1`);
+    });
+
+    it('normalises CRLF line endings in the copy without shifting line indices', () => {
+        const md = '> [!note] A\r\n> a\r\n\r\n> [!note] B';
+        const marked = markNoteHeaders(md, locateNotes(md)).split('\n');
+        expect(marked[3]).toBe(`> [!note] ${NOTE_MARKER_PREFIX}1`);
+    });
+
+    it('returns the markdown unchanged when there are no locations', () => {
+        const md = doc('plain', 'text');
+        expect(markNoteHeaders(md, [])).toBe(md);
     });
 });

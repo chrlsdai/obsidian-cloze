@@ -166,6 +166,11 @@ async function updateNotes(
 ): Promise<void> {
     if (!items.length) return;
 
-    const payload = await factory.buildUpdateNotesPayload(items.map(({ note }) => note));
+    const notes = items.map(({ note }) => note);
+    // Read current tags first so Anki-managed tags (leech, marked) survive
+    // the tag replacement that updateNote performs.
+    const ids = notes.flatMap(note => note.id !== undefined ? [note.id] : []);
+    const currentTags = await client.fetchNoteTags(ids);
+    const payload = await factory.buildUpdateNotesPayload(notes, currentTags);
     await client.updateNotes(payload);
 }

@@ -1,9 +1,8 @@
 /**
  * Matches only *top-level* `[!note]` callouts — i.e. callouts with no
  * ancestor callout of their own. Mirrors the single-level restriction
- * NOTE_HEADER_REGEX enforces on the raw-Markdown side, so the DOM-based
- * and line-based note counts (see NoteFile.parse) never disagree over
- * whether a nested `[!note]` counts as a card.
+ * NOTE_HEADER_REGEX enforces on the raw-Markdown side, so a nested
+ * `[!note]` is body content on both sides rather than a card of its own.
  */
 export const NOTE_SELECTOR = `.callout[data-callout="note"]:not(.callout .callout[data-callout="note"])`;
 export const METADATA_SELECTOR = `:scope > .callout[data-callout="note-metadata"]`;
@@ -11,6 +10,17 @@ export const METADATA_SELECTOR = `:scope > .callout[data-callout="note-metadata"
 /** Matches only a top-level `[!note]` header; mirrors NOTE_SELECTOR on the DOM side. */
 export const NOTE_HEADER_REGEX = /^>(?!\s*>)\s*\[!note\]-?/i
 export const METADATA_HEADER_REGEX = /^>\s*>\s*\[!note-metadata\]-?/i
+
+/**
+ * Prefix of the marker written into each card's title in the copy of a file
+ * that gets rendered (see markNoteHeaders), followed by the card's index in
+ * locateNotes() output. Lets each rendered card be paired with its exact
+ * source location.
+ */
+export const NOTE_MARKER_PREFIX = 'obsidian-cloze-loc-';
+
+/** Matches rendered content embedded from another note; its cards sync from their own file. */
+export const EMBED_SELECTOR = '.internal-embed, .markdown-embed';
 
 export const NOTE_HEADER = '> [!note]'
 export const METADATA_HEADER = '>> [!note-metadata]-'

@@ -4,7 +4,13 @@
  * re-read or re-uploaded twice.
  */
 
-import { resolveNoteMedia, createEmptyMediaCache, MediaCache } from '../src/anki/media';
+import {
+    resolveNoteMedia,
+    createEmptyMediaCache,
+    MediaCache,
+    reconcileUploads,
+    UPLOAD_FILENAME_PATTERN,
+} from '../src/anki/media';
 
 const CTX = { vaultName: 'MyVault', fileName: 'Note.md', filePath: 'Note.md' };
 
@@ -49,6 +55,9 @@ function makeApp(
         },
         vault: {
             readBinary,
+            getFileByPath: jest.fn(
+                (path: string) => Object.values(files).find(f => f.path === path) ?? null,
+            ),
             adapter: {
                 getFullPath: jest.fn((path: string) => `/vault/${path}`),
             },
@@ -224,6 +233,124 @@ describe('resolveNoteMedia — user embeds an image in a flashcard note', () => 
             expect(el.innerHTML).toBe(before);
             expect(client.storeMediaFile).not.toHaveBeenCalled();
         });
+    });
+});
+
+describe('reconcileUploads — Anki changed outside the plugin (e.g. profile switch)', () => {
+    const HASH_A = 'a'.repeat(64);
+    const HASH_B = 'b'.repeat(64);
+
+    function cacheWith(...hashes: string[]): MediaCache {
+        const cache = createEmptyMediaCache();
+        for (const hash of hashes) {
+            cache.uploads[hash] = { filename: `${hash}.png`, uploadedAt: 1 };
+        }
+        return cache;
+    }
+
+    /** A client whose media listing returns `listing`; uploads succeed unless overridden. */
+    function makeAnki(listing: Promise<string[]>, storeMediaFile = jest.fn().mockResolvedValue('ok')) {
+        return { fetchMediaFileNames: jest.fn().mockReturnValue(listing), storeMediaFile };
+    }
+
+    it('leaves records for files Anki still has untouched and uploads nothing', async () => {
+        const cache = cacheWith(HASH_A);
+        const client = makeAnki(Promise.resolve([`${HASH_A}.png`]));
+
+        await reconcileUploads({ app: makeApp({}, {}) as any, client: client as any, cache });
+
+        expect(cache.uploads[HASH_A]).toEqual({ filename: `${HASH_A}.png`, uploadedAt: 1 });
+        expect(client.storeMediaFile).not.toHaveBeenCalled();
+    });
+
+    it('re-uploads a missing image from its unchanged vault file under the same name', async () => {
+        const cache = cacheWith(HASH_A);
+        cache.fileHashes['img/a.png'] = { mtime: 5, hash: HASH_A };
+        const app = makeApp({ 'img/a.png': makeFile('img/a.png', 5) }, {});
+        const client = makeAnki(Promise.resolve([]));
+
+        await reconcileUploads({ app: app as any, client: client as any, cache });
+
+        expect(client.storeMediaFile).toHaveBeenCalledWith(`${HASH_A}.png`, '/vault/img/a.png');
+        expect(cache.uploads[HASH_A]?.filename).toBe(`${HASH_A}.png`);
+    });
+
+    it('drops the record without uploading when the vault file changed since it was hashed', async () => {
+        const cache = cacheWith(HASH_A);
+        cache.fileHashes['a.png'] = { mtime: 5, hash: HASH_A };
+        const app = makeApp({ 'a.png': makeFile('a.png', 9) }, {});
+        const client = makeAnki(Promise.resolve([]));
+
+        await reconcileUploads({ app: app as any, client: client as any, cache });
+
+        expect(client.storeMediaFile).not.toHaveBeenCalled();
+        expect(cache.uploads[HASH_A]).toBeUndefined();
+    });
+
+    it('drops the record when no vault file with that content is known', async () => {
+        const cache = cacheWith(HASH_A, HASH_B);
+        const client = makeAnki(Promise.resolve([`${HASH_A}.png`]));
+
+        await reconcileUploads({ app: makeApp({}, {}) as any, client: client as any, cache });
+
+        expect(Object.keys(cache.uploads)).toEqual([HASH_A]);
+    });
+
+    it('drops the record if the re-upload fails, so a later sync tries again', async () => {
+        const warn = jest.spyOn(console, 'warn').mockImplementation(() => {});
+        const cache = cacheWith(HASH_A);
+        cache.fileHashes['a.png'] = { mtime: 5, hash: HASH_A };
+        const app = makeApp({ 'a.png': makeFile('a.png', 5) }, {});
+        const client = makeAnki(Promise.resolve([]), jest.fn().mockRejectedValue(new Error('denied')));
+
+        await reconcileUploads({ app: app as any, client: client as any, cache });
+
+        expect(cache.uploads[HASH_A]).toBeUndefined();
+        warn.mockRestore();
+    });
+
+    it('lists only files named like plugin uploads, not the whole media collection', async () => {
+        const client = makeAnki(Promise.resolve([`${HASH_A}.png`]));
+
+        await reconcileUploads({ app: makeApp({}, {}) as any, client: client as any, cache: cacheWith(HASH_A) });
+
+        expect(client.fetchMediaFileNames).toHaveBeenCalledWith(UPLOAD_FILENAME_PATTERN);
+        expect(UPLOAD_FILENAME_PATTERN).toBe(`${'?'.repeat(64)}.*`);
+    });
+
+    it('makes no request when nothing has been uploaded yet', async () => {
+        const client = makeAnki(Promise.resolve([]));
+
+        await reconcileUploads({ app: makeApp({}, {}) as any, client: client as any, cache: createEmptyMediaCache() });
+
+        expect(client.fetchMediaFileNames).not.toHaveBeenCalled();
+    });
+
+    it('keeps the cache unchanged if Anki cannot be asked, so the sync still proceeds', async () => {
+        const warn = jest.spyOn(console, 'warn').mockImplementation(() => {});
+        const cache = cacheWith(HASH_A);
+        const client = makeAnki(Promise.reject(new Error('unsupported action')));
+
+        await expect(
+            reconcileUploads({ app: makeApp({}, {}) as any, client: client as any, cache }),
+        ).resolves.toBeUndefined();
+
+        expect(Object.keys(cache.uploads)).toEqual([HASH_A]);
+        warn.mockRestore();
+    });
+
+    it('lets a dropped image be uploaded again the next time a card uses it', async () => {
+        const cache = createEmptyMediaCache();
+        const client = makeClient();
+        const file = makeFile('diagram.png', 1);
+        const app = makeApp({ 'diagram.png': file }, { 'diagram.png': 'bytes-a' });
+        await resolveNoteMedia(makeEl(embedHtml('diagram.png')), CTX, { app: app as any, client: client as any, cache });
+
+        file.stat.mtime = 2; // changed since hashed, so reconcile can't re-upload it itself
+        await reconcileUploads({ app: app as any, client: makeAnki(Promise.resolve([])) as any, cache });
+        await resolveNoteMedia(makeEl(embedHtml('diagram.png')), CTX, { app: app as any, client: client as any, cache });
+
+        expect(client.storeMediaFile).toHaveBeenCalledTimes(2);
     });
 });
 

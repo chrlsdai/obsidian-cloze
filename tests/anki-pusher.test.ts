@@ -32,6 +32,7 @@ type MockClient = {
     fetchModelFields: jest.Mock;
     addNotes: jest.Mock;
     updateNotes: jest.Mock;
+    fetchNoteTags: jest.Mock;
 };
 
 /** Builds a fully-functional mock client with valid defaults for every method. */
@@ -42,6 +43,7 @@ function makeClient(overrides: Partial<MockClient> = {}): MockClient {
         fetchModelFields: jest.fn().mockResolvedValue(['Front', 'Back']),
         addNotes: jest.fn().mockResolvedValue([]),
         updateNotes: jest.fn().mockResolvedValue(undefined),
+        fetchNoteTags: jest.fn().mockResolvedValue(new Map()),
         ...overrides,
     };
 }
@@ -390,6 +392,39 @@ describe('pushNotes — user triggers a sync from Obsidian to Anki', () => {
 
             expect(updates[0]).toEqual({});
             expect(updates[1]).toEqual({});
+        });
+
+        it('reads the current Anki tags of exactly the notes being updated', async () => {
+            const client = makeClient({ addNotes: jest.fn().mockResolvedValue([1]) });
+
+            await pushNotes(
+                [makeNote(101), makeNote(), makeNote(103)],
+                VALID_CONFIG,
+                CONTEXT,
+                client as any, APP, MEDIA_CACHE,
+            );
+
+            expect(client.fetchNoteTags).toHaveBeenCalledWith([101, 103]);
+        });
+
+        it('passes the fetched Anki tags to the payload factory', async () => {
+            const currentTags = new Map([[101, ['leech']]]);
+            const client = makeClient({ fetchNoteTags: jest.fn().mockResolvedValue(currentTags) });
+            const { AnkiPayloadFactory } = jest.requireMock('../src/anki/payload-factory');
+            (AnkiPayloadFactory as jest.Mock).mockClear();
+
+            await pushNotes([makeNote(101)], VALID_CONFIG, CONTEXT, client as any, APP, MEDIA_CACHE);
+
+            const factory = (AnkiPayloadFactory as jest.Mock).mock.results[0].value;
+            expect(factory.buildUpdateNotesPayload).toHaveBeenCalledWith([expect.anything()], currentTags);
+        });
+
+        it('does not read Anki tags when there are no existing notes to update', async () => {
+            const client = makeClient({ addNotes: jest.fn().mockResolvedValue([1]) });
+
+            await pushNotes([makeNote()], VALID_CONFIG, CONTEXT, client as any, APP, MEDIA_CACHE);
+
+            expect(client.fetchNoteTags).not.toHaveBeenCalled();
         });
 
         it('does not call addNotes when every note already has an Anki ID', async () => {

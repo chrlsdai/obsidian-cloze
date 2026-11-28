@@ -1,7 +1,7 @@
 import { App, Component, MarkdownRenderer, TFile } from "obsidian";
 import { Note, NoteContext, NoteLocation, NoteUpdate } from "./schema";
-import { parseNotesFromElement } from "./parsing";
-import { locateNotes, applyNoteUpdates } from "./writing";
+import { parseMarkedNotes } from "./parsing";
+import { locateNotes, applyNoteUpdates, markNoteHeaders } from "./writing";
 
 /**
  * Represents a single Obsidian markdown file containing flashcard notes.
@@ -14,6 +14,7 @@ export class NoteFile {
     private locations: NoteLocation[] = [];
     private isStale = false;
     private markdown: string = '';
+    private skipped = 0;
 
     private constructor(
         private readonly ctx: NoteContext,
@@ -23,14 +24,12 @@ export class NoteFile {
     // ── Construction ─────────────────────────────────────────────────────────────
 
     /**
-     * Reads the file, renders its markdown to HTML, and cross-references
-     * located note positions with parsed notes.
+     * Reads the file, renders its markdown to HTML, and pairs each rendered
+     * card with its location in the raw markdown.
      *
      * @param app  - The Obsidian app instance.
      * @param file - The vault file to load.
      * @returns A fully initialised `NoteFile` instance.
-     * @throws {NoteFileMismatchError} If the number of note locations found in
-     *   raw markdown differs from the number of notes parsed from rendered HTML.
      */
     static async load(app: App, file: TFile): Promise<NoteFile> {
         const ctx: NoteContext = {
@@ -60,28 +59,50 @@ export class NoteFile {
         return this.isStale;
     }
 
+    /**
+     * Number of cards that render in this file but couldn't be traced back to
+     * a line in it (e.g. a card inside a list item). They are not in
+     * {@link notes} and are not synced.
+     */
+    get skippedCount(): number {
+        return this.skipped;
+    }
+
     // ── Read ─────────────────────────────────────────────────────────────────────
 
     /**
-     * Reads and parses the file, populating `markdown`, `locations`, and `noteList`.
+     * Reads and parses the file, populating `markdown`, `locations`,
+     * `noteList`, and `skipped`.
+     *
+     * Cards are found twice: in the raw Markdown (where IDs get written) and
+     * in the rendered HTML (where their content comes from). Rather than
+     * pairing the two lists by position, each card's header is marked with
+     * its location index in a render-only copy, so every rendered card names
+     * its own source location. Located "cards" that never render as a callout
+     * (e.g. inside a code block) simply have no rendered match.
      *
      * @param app  - The Obsidian app instance.
      * @param file - The vault file to parse.
-     * @throws {NoteFileMismatchError} If located and parsed note counts differ.
      */
     private async parse(app: App, file: TFile): Promise<void> {
         const markdown = await app.vault.read(file);
         const locations = locateNotes(markdown);
-        const container = await this.renderToElement(app, markdown, file.path);
-        const rawNotes = parseNotesFromElement(container);
+        const container = await this.renderToElement(
+            app,
+            markNoteHeaders(markdown, locations),
+            file.path,
+        );
+        const { notes, skippedCount } = parseMarkedNotes(container);
 
-        if (rawNotes.length !== locations.length) {
-            throw new NoteFileMismatchError(locations.length, rawNotes.length);
-        }
+        const paired = notes.flatMap(({ note, locationIndex }) => {
+            const location = locations[locationIndex];
+            return location ? [{ note, location }] : [];
+        });
 
         this.markdown = markdown;
-        this.locations = locations;
-        this.noteList = rawNotes;
+        this.locations = paired.map(p => p.location);
+        this.noteList = paired.map(p => p.note);
+        this.skipped = skippedCount + (notes.length - paired.length);
     }
 
     /**
@@ -153,17 +174,6 @@ export class NoteFile {
         if (this.isStale) {
             throw new NoteFileStaleError();
         }
-    }
-}
-
-export class NoteFileMismatchError extends Error {
-    constructor(located: number, parsed: number) {
-        super(
-            `NoteFile found ${located} note location(s) in markdown ` +
-            `but ${parsed} note(s) parsed from rendered HTML. ` +
-            `The file may be malformed.`,
-        );
-        this.name = "NoteFileMismatchError";
     }
 }
 

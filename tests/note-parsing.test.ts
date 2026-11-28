@@ -5,8 +5,8 @@
  *
  */
 
-import { parseNotesFromElement, MalformedNoteError, InvalidMetadataError } from '../src/note/parsing';
-import { NOTE_SELECTOR, METADATA_SELECTOR } from '../src/note/schema';
+import { parseNotesFromElement, parseMarkedNotes, MalformedNoteError, InvalidMetadataError } from '../src/note/parsing';
+import { NOTE_SELECTOR, METADATA_SELECTOR, NOTE_MARKER_PREFIX } from '../src/note/schema';
 
 // ─────────────────────────────────────────────────────────────────────────────
 // DOM helpers
@@ -200,9 +200,8 @@ describe('multiple notes', () => {
 
 describe('nested note callouts are excluded (top-level only)', () => {
     // NOTE_SELECTOR must only match top-level `[!note]` callouts, mirroring
-    // the restriction NOTE_HEADER_REGEX enforces on raw Markdown — otherwise
-    // the DOM-based count here and the line-based count in locateNotes()
-    // would disagree and NoteFile would throw NoteFileMismatchError.
+    // the restriction NOTE_HEADER_REGEX enforces on raw Markdown, so a nested
+    // `[!note]` is treated as body content rather than as a card of its own.
 
     it('a [!note] nested inside another [!note] is not parsed as its own Note', () => {
         const outer = makeNoteEl();
@@ -540,5 +539,85 @@ describe('integration', () => {
         expect(n.id).toBeUndefined();
         expect(n.noteFields).toEqual({});
         expect(n.tags.length).toBe(0);
+    });
+});
+
+describe('parseMarkedNotes — pairing rendered cards with their source location', () => {
+    /** A note callout with a rendered title, as Obsidian builds it. */
+    function makeTitledNoteEl(title: string, contentHTML = ''): HTMLElement {
+        const note = makeNoteEl(contentHTML);
+        const titleEl = document.createElement('div');
+        titleEl.classList.add('callout-title');
+        const inner = document.createElement('div');
+        inner.classList.add('callout-title-inner');
+        inner.textContent = title;
+        titleEl.appendChild(inner);
+        note.prepend(titleEl);
+        return note;
+    }
+
+    const marked = (index: number, contentHTML = '') =>
+        makeTitledNoteEl(`${NOTE_MARKER_PREFIX}${index}`, contentHTML);
+
+    function root(...els: HTMLElement[]): HTMLElement {
+        const div = document.createElement('div');
+        els.forEach(el => div.appendChild(el));
+        return div;
+    }
+
+    it('pairs each card with the location index in its title marker', () => {
+        const { notes, skippedCount } = parseMarkedNotes(root(marked(1, '<p>a</p>'), marked(3, '<p>b</p>')));
+        expect(notes.map(n => n.locationIndex)).toEqual([1, 3]);
+        expect(notes[0].note.textElement.textContent).toBe('a');
+        expect(skippedCount).toBe(0);
+    });
+
+    it('skips and counts a card with no marker (e.g. one inside a list item)', () => {
+        const li = document.createElement('li');
+        li.appendChild(makeTitledNoteEl('My card'));
+        const { notes, skippedCount } = parseMarkedNotes(root(marked(0), li));
+        expect(notes).toHaveLength(1);
+        expect(skippedCount).toBe(1);
+    });
+
+    it('skips a card without a title at all', () => {
+        expect(parseMarkedNotes(root(makeNoteEl('<p>x</p>'))).skippedCount).toBe(1);
+    });
+
+    it('does not parse a skipped card, so its malformed metadata cannot fail the file', () => {
+        const broken = makeTitledNoteEl('unmarked');
+        broken.querySelector('.callout-content')!.append(makeMetaEl('id: 1'), makeMetaEl('id: 2'));
+        expect(() => parseMarkedNotes(root(broken))).not.toThrow();
+    });
+
+    it('ignores cards embedded from another note without counting them', () => {
+        const embed = document.createElement('div');
+        embed.classList.add('internal-embed', 'markdown-embed');
+        embed.appendChild(makeTitledNoteEl('from another file'));
+        expect(parseMarkedNotes(root(marked(0), embed))).toEqual({
+            notes: [expect.objectContaining({ locationIndex: 0 })],
+            skippedCount: 0,
+        });
+    });
+
+    it('treats a repeated marker as skipped rather than pairing two cards with one location', () => {
+        const { notes, skippedCount } = parseMarkedNotes(root(marked(0), marked(0)));
+        expect(notes).toHaveLength(1);
+        expect(skippedCount).toBe(1);
+    });
+
+    it('rejects a marker whose index is not a plain integer', () => {
+        const el = makeTitledNoteEl(`${NOTE_MARKER_PREFIX}1x`);
+        expect(parseMarkedNotes(root(el)).skippedCount).toBe(1);
+    });
+
+    it('reads only the card\'s own title, not a nested callout\'s', () => {
+        const outer = makeNoteEl();
+        outer.querySelector('.callout-content')!.appendChild(marked(4));
+        expect(parseMarkedNotes(root(outer)).skippedCount).toBe(1);
+    });
+
+    it('throws TypeError for a non-element argument', () => {
+        expect(() => parseMarkedNotes(null as any)).toThrow(TypeError);
     });
 });

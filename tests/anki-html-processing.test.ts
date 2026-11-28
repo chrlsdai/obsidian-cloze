@@ -76,6 +76,26 @@ describe('user marks words as cloze deletions in a note', () => {
         );
     });
 
+    it('escapes special characters in the cloze answer exactly once', () => {
+        // Regression: the body was read as HTML then re-inserted as text,
+        // so `&` reached Anki as `&amp;amp;` and displayed as "&amp;".
+        const el = makeEl('<p><span class="cloze">R &amp; D &lt;3</span></p>');
+        transformClozes(el);
+        expect(el.innerHTML).toBe('<p>{{c1::R &amp; D &lt;3}}</p>');
+    });
+
+    it('escapes special characters in the hint exactly once', () => {
+        const el = makeEl('<p><span class="cloze" hint="x < y &amp; z">a</span></p>');
+        transformClozes(el);
+        expect(el.innerHTML).toBe('<p>{{c1::a::x &lt; y &amp; z}}</p>');
+    });
+
+    it('keeps inline markup inside a cloze as real HTML rather than escaped text', () => {
+        const el = makeEl('<p><span class="cloze">a <b>bold</b> word</span></p>');
+        transformClozes(el);
+        expect(el.innerHTML).toBe('<p>{{c1::a <b>bold</b> word}}</p>');
+    });
+
     it('auto-assigns IDs that skip over every explicitly reserved ID', () => {
         // LIKELY MISS: a plain counter starting at 1 would collide with id="1" and id="3".
         const el = makeEl(
